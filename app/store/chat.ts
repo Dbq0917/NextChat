@@ -84,6 +84,7 @@ export interface ChatStat {
 export interface ChatSession {
   id: string;
   topic: string;
+  isDeleted?: boolean;
 
   memoryPrompt: string;
   messages: ChatMessage[];
@@ -239,6 +240,13 @@ export const useChatStore = createPersistStore(
       };
     }
 
+    function isSessionActive(targetSession: ChatSession) {
+      return (
+        !targetSession.isDeleted &&
+        get().sessions.some((session) => session.id === targetSession.id)
+      );
+    }
+
     const methods = {
       forkSession() {
         // 获取当前会话
@@ -267,6 +275,7 @@ export const useChatStore = createPersistStore(
       },
 
       clearSessions() {
+        get().sessions.forEach((session) => (session.isDeleted = true));
         set(() => ({
           sessions: [createEmptySession()],
           currentSessionIndex: 0,
@@ -340,6 +349,8 @@ export const useChatStore = createPersistStore(
 
         if (!deletedSession) return;
 
+        deletedSession.isDeleted = true;
+
         const sessions = get().sessions.slice();
         sessions.splice(index, 1);
 
@@ -370,6 +381,7 @@ export const useChatStore = createPersistStore(
           {
             text: Locale.Home.Revert,
             onClick() {
+              deletedSession.isDeleted = false;
               set(() => restoreState);
             },
           },
@@ -392,6 +404,8 @@ export const useChatStore = createPersistStore(
       },
 
       onNewMessage(message: ChatMessage, targetSession: ChatSession) {
+        if (!isSessionActive(targetSession)) return;
+
         get().updateTargetSession(targetSession, (session) => {
           session.messages = session.messages.concat();
           session.lastUpdate = Date.now();
@@ -399,7 +413,7 @@ export const useChatStore = createPersistStore(
 
         get().updateStat(message, targetSession);
 
-        get().checkMcpJson(message);
+        get().checkMcpJson(message, targetSession);
 
         get().summarizeSession(false, targetSession);
       },
@@ -408,8 +422,11 @@ export const useChatStore = createPersistStore(
         content: string,
         attachImages?: string[],
         isMcpResponse?: boolean,
+        targetSession?: ChatSession,
       ) {
-        const session = get().currentSession();
+        const session = targetSession ?? get().currentSession();
+        if (!session || !isSessionActive(session)) return;
+
         const modelConfig = session.mask.modelConfig;
 
         // MCP Response no need to fill template
@@ -440,7 +457,9 @@ export const useChatStore = createPersistStore(
         });
 
         // get recent messages
-        const recentMessages = await get().getMessagesWithMemory();
+        const recentMessages = await get().getMessagesWithMemory(session);
+        if (!isSessionActive(session)) return;
+
         const sendMessages = recentMessages.concat(userMessage);
         const messageIndex = session.messages.length + 1;
 
@@ -461,7 +480,10 @@ export const useChatStore = createPersistStore(
         api.llm.chat({
           messages: sendMessages,
           config: { ...modelConfig, stream: true },
+          session,
           onUpdate(message) {
+            if (!isSessionActive(session)) return;
+
             botMessage.streaming = true;
             if (message) {
               botMessage.content = message;
@@ -472,7 +494,7 @@ export const useChatStore = createPersistStore(
           },
           async onFinish(message) {
             botMessage.streaming = false;
-            if (message) {
+            if (message && isSessionActive(session)) {
               botMessage.content = message;
               botMessage.date = new Date().toLocaleString();
               get().onNewMessage(botMessage, session);
@@ -480,12 +502,16 @@ export const useChatStore = createPersistStore(
             ChatControllerPool.remove(session.id, botMessage.id);
           },
           onBeforeTool(tool: ChatMessageTool) {
+            if (!isSessionActive(session)) return;
+
             (botMessage.tools = botMessage?.tools || []).push(tool);
             get().updateTargetSession(session, (session) => {
               session.messages = session.messages.concat();
             });
           },
           onAfterTool(tool: ChatMessageTool) {
+            if (!isSessionActive(session)) return;
+
             botMessage?.tools?.forEach((t, i, tools) => {
               if (tool.id == t.id) {
                 tools[i] = { ...tool };
@@ -496,6 +522,14 @@ export const useChatStore = createPersistStore(
             });
           },
           onError(error) {
+            if (!isSessionActive(session)) {
+              ChatControllerPool.remove(
+                session.id,
+                botMessage.id ?? messageIndex,
+              );
+              return;
+            }
+
             const isAborted = error.message?.includes?.("aborted");
             botMessage.content +=
               "\n\n" +
@@ -527,8 +561,8 @@ export const useChatStore = createPersistStore(
         });
       },
 
-      getMemoryPrompt() {
-        const session = get().currentSession();
+      getMemoryPrompt(targetSession?: ChatSession) {
+        const session = targetSession ?? get().currentSession();
 
         if (session.memoryPrompt.length) {
           return {
@@ -539,8 +573,8 @@ export const useChatStore = createPersistStore(
         }
       },
 
-      async getMessagesWithMemory() {
-        const session = get().currentSession();
+      async getMessagesWithMemory(targetSession?: ChatSession) {
+        const session = targetSession ?? get().currentSession();
         const modelConfig = session.mask.modelConfig;
         const clearContextIndex = session.clearContextIndex ?? 0;
         const messages = session.messages.slice();
@@ -588,7 +622,7 @@ export const useChatStore = createPersistStore(
             systemPrompts.at(0)?.content ?? "empty",
           );
         }
-        const memoryPrompt = get().getMemoryPrompt();
+        const memoryPrompt = get().getMemoryPrompt(session);
         // long term memory
         const shouldSendLongTermMemory =
           modelConfig.sendMemory &&
@@ -664,6 +698,8 @@ export const useChatStore = createPersistStore(
         refreshTitle: boolean = false,
         targetSession: ChatSession,
       ) {
+        if (!isSessionActive(targetSession)) return;
+
         const config = useAppConfig.getState();
         const session = targetSession;
         const modelConfig = session.mask.modelConfig;
@@ -742,7 +778,7 @@ export const useChatStore = createPersistStore(
             Math.max(0, n - modelConfig.historyMessageCount),
           );
         }
-        const memoryPrompt = get().getMemoryPrompt();
+        const memoryPrompt = get().getMemoryPrompt(session);
         if (memoryPrompt) {
           // add memory prompt
           toBeSummarizedMsgs.unshift(memoryPrompt);
@@ -780,6 +816,7 @@ export const useChatStore = createPersistStore(
               providerName,
             },
             onUpdate(message) {
+              if (session.isDeleted) return;
               session.memoryPrompt = message;
             },
             onFinish(message, responseRes) {
@@ -808,6 +845,8 @@ export const useChatStore = createPersistStore(
         targetSession: ChatSession,
         updater: (session: ChatSession) => void,
       ) {
+        if (!isSessionActive(targetSession)) return;
+
         const sessions = get().sessions;
         const index = sessions.findIndex((s) => s.id === targetSession.id);
         if (index < 0) return;
@@ -826,7 +865,10 @@ export const useChatStore = createPersistStore(
       },
 
       /** check if the message contains MCP JSON and execute the MCP action */
-      checkMcpJson(message: ChatMessage) {
+      checkMcpJson(message: ChatMessage, targetSession?: ChatSession) {
+        const session = targetSession ?? get().currentSession();
+        if (!isSessionActive(session)) return;
+
         const mcpEnabled = isMcpEnabled();
         if (!mcpEnabled) return;
         const content = getMessageTextContent(message);
@@ -842,6 +884,8 @@ export const useChatStore = createPersistStore(
                 useAccessStore.getState().accessCode,
               )
                 .then((result) => {
+                  if (!isSessionActive(session)) return;
+
                   console.log("[MCP Response]", result);
                   const mcpResponse =
                     typeof result === "object"
@@ -851,6 +895,7 @@ export const useChatStore = createPersistStore(
                     `\`\`\`json:mcp-response:${mcpRequest.clientId}\n${mcpResponse}\n\`\`\``,
                     [],
                     true,
+                    session,
                   );
                 })
                 .catch((error) => showToast("MCP execution failed", error));
