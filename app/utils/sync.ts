@@ -145,21 +145,58 @@ export function mergeAppState(localState: AppState, remoteState: AppState) {
   return localState;
 }
 
+type UpdateMetadata = {
+  lastUpdateTime?: number;
+  lastUpdateRevision?: number;
+  lastUpdateId?: string;
+};
+
+function getRevision(state: UpdateMetadata) {
+  return typeof state.lastUpdateRevision === "number" &&
+    Number.isFinite(state.lastUpdateRevision)
+    ? state.lastUpdateRevision
+    : undefined;
+}
+
+function compareUpdateMetadata(
+  localState: UpdateMetadata,
+  remoteState: UpdateMetadata,
+) {
+  const localRevision = getRevision(localState);
+  const remoteRevision = getRevision(remoteState);
+
+  if (localRevision !== undefined && remoteRevision !== undefined) {
+    if (localRevision !== remoteRevision) {
+      return localRevision - remoteRevision;
+    }
+
+    const localUpdateId = localState.lastUpdateId ?? "";
+    const remoteUpdateId = remoteState.lastUpdateId ?? "";
+    return localUpdateId === remoteUpdateId
+      ? 0
+      : localUpdateId > remoteUpdateId
+      ? 1
+      : -1;
+  }
+
+  // Backups created before revision tracking only have a timestamp.
+  const localUpdateTime = localState.lastUpdateTime ?? 0;
+  const remoteUpdateTime = remoteState.lastUpdateTime ?? 0;
+  return localUpdateTime - remoteUpdateTime;
+}
+
 /**
- * Merge state with `lastUpdateTime`, older state will be override
+ * Merge state with the newer update metadata. Revision is the primary
+ * comparison key so device clock skew cannot make one device always win.
+ * States without a revision use `lastUpdateTime` for backwards compatibility.
  */
-export function mergeWithUpdate<T extends { lastUpdateTime?: number }>(
+export function mergeWithUpdate<T extends UpdateMetadata>(
   localState: T,
   remoteState: T,
 ) {
-  const localUpdateTime = localState.lastUpdateTime ?? 0;
-  const remoteUpdateTime = localState.lastUpdateTime ?? 1;
-
-  if (localUpdateTime < remoteUpdateTime) {
-    merge(remoteState, localState);
-    return { ...remoteState };
-  } else {
+  if (compareUpdateMetadata(localState, remoteState) < 0) {
     merge(localState, remoteState);
-    return { ...localState };
   }
+
+  return { ...localState };
 }

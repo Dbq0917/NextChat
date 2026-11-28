@@ -14,6 +14,8 @@ type SecondParam<T> = T extends (
 
 type MakeUpdater<T> = {
   lastUpdateTime: number;
+  lastUpdateRevision: number;
+  lastUpdateId: string;
   _hasHydrated: boolean;
 
   markUpdate: () => void;
@@ -47,6 +49,8 @@ export function createPersistStore<T extends object, M>(
         {
           ...state,
           lastUpdateTime: 0,
+          lastUpdateRevision: 0,
+          lastUpdateId: "",
           _hasHydrated: false,
         },
         (set, get) => {
@@ -54,9 +58,11 @@ export function createPersistStore<T extends object, M>(
             ...methods(set, get as any),
 
             markUpdate() {
-              set({ lastUpdateTime: Date.now() } as Partial<
-                T & M & MakeUpdater<T>
-              >);
+              set({
+                lastUpdateTime: Date.now(),
+                lastUpdateRevision: (get().lastUpdateRevision ?? 0) + 1,
+                lastUpdateId: createUpdateId(),
+              } as Partial<T & M & MakeUpdater<T>>);
             },
             update(updater) {
               const state = deepClone(get());
@@ -64,6 +70,8 @@ export function createPersistStore<T extends object, M>(
               set({
                 ...state,
                 lastUpdateTime: Date.now(),
+                lastUpdateRevision: (state.lastUpdateRevision ?? 0) + 1,
+                lastUpdateId: createUpdateId(),
               });
             },
             setHasHydrated: (state: boolean) => {
@@ -75,4 +83,15 @@ export function createPersistStore<T extends object, M>(
       persistOptions as any,
     ),
   );
+}
+
+function createUpdateId() {
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.randomUUID === "function"
+  ) {
+    return crypto.randomUUID();
+  }
+
+  return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
