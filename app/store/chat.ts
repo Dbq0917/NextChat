@@ -95,6 +95,16 @@ export interface ChatSession {
   mask: Mask;
 }
 
+/**
+ * A tombstone marking a session that was deleted locally. It is kept around so
+ * that the deletion can be propagated to other devices during sync instead of
+ * being resurrected by the remote copy.
+ */
+export interface DeletedSession {
+  id: string;
+  deletedAt: number;
+}
+
 export const DEFAULT_TOPIC = Locale.Store.DefaultTopic;
 export const BOT_HELLO: ChatMessage = createMessage({
   role: "assistant",
@@ -227,6 +237,8 @@ const DEFAULT_CHAT_STATE = {
   sessions: [createEmptySession()],
   currentSessionIndex: 0,
   lastInput: "",
+  // sessions deleted on this device, propagated through cloud sync
+  deletedSessions: [] as DeletedSession[],
 };
 
 export const useChatStore = createPersistStore(
@@ -267,9 +279,16 @@ export const useChatStore = createPersistStore(
       },
 
       clearSessions() {
+        const now = Date.now();
+        const deletedSessions = get()
+          .sessions.filter((session) => session.messages.length > 0)
+          .map((session) => ({ id: session.id, deletedAt: now }));
         set(() => ({
           sessions: [createEmptySession()],
           currentSessionIndex: 0,
+          deletedSessions: get().deletedSessions
+            .filter((item) => !deletedSessions.some((d) => d.id === item.id))
+            .concat(deletedSessions),
         }));
       },
 
@@ -343,6 +362,12 @@ export const useChatStore = createPersistStore(
         const sessions = get().sessions.slice();
         sessions.splice(index, 1);
 
+        // record a tombstone so the deletion can be synced to other devices
+        const deletedSessions = get()
+          .deletedSessions.filter((item) => item.id !== deletedSession.id)
+          .concat({ id: deletedSession.id, deletedAt: Date.now() });
+        const previousDeletedSessions = get().deletedSessions.slice();
+
         const currentIndex = get().currentSessionIndex;
         let nextIndex = Math.min(
           currentIndex - Number(index < currentIndex),
@@ -363,6 +388,7 @@ export const useChatStore = createPersistStore(
         set(() => ({
           currentSessionIndex: nextIndex,
           sessions,
+          deletedSessions,
         }));
 
         showToast(
@@ -370,7 +396,10 @@ export const useChatStore = createPersistStore(
           {
             text: Locale.Home.Revert,
             onClick() {
-              set(() => restoreState);
+              set(() => ({
+                ...restoreState,
+                deletedSessions: previousDeletedSessions,
+              }));
             },
           },
           5000,
@@ -866,7 +895,7 @@ export const useChatStore = createPersistStore(
   },
   {
     name: StoreKey.Chat,
-    version: 3.3,
+    version: 3.4,
     migrate(persistedState, version) {
       const state = persistedState as any;
       const newState = JSON.parse(
@@ -929,6 +958,10 @@ export const useChatStore = createPersistStore(
           s.mask.modelConfig.compressModel = "";
           s.mask.modelConfig.compressProviderName = "";
         });
+      }
+
+      if (version < 3.4) {
+        newState.deletedSessions = [];
       }
 
       return newState as any;
