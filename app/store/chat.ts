@@ -31,6 +31,7 @@ import {
 import Locale, { getLang } from "../locales";
 import { prettyObject } from "../utils/format";
 import { createPersistStore } from "../utils/store";
+import { mergeChatStates, type SessionTombstone } from "../utils/session-merge";
 import { estimateTokenLength } from "../utils/token";
 import { ModelConfig, ModelType, useAppConfig } from "./config";
 import { useAccessStore } from "./access";
@@ -227,6 +228,7 @@ const DEFAULT_CHAT_STATE = {
   sessions: [createEmptySession()],
   currentSessionIndex: 0,
   lastInput: "",
+  tombstones: [] as SessionTombstone[],
 };
 
 export const useChatStore = createPersistStore(
@@ -342,6 +344,10 @@ export const useChatStore = createPersistStore(
 
         const sessions = get().sessions.slice();
         sessions.splice(index, 1);
+        const deletedAt = Date.now();
+        const tombstones = get()
+          .tombstones.filter((tombstone) => tombstone.id !== deletedSession.id)
+          .concat({ id: deletedSession.id, deletedAt });
 
         const currentIndex = get().currentSessionIndex;
         let nextIndex = Math.min(
@@ -358,11 +364,15 @@ export const useChatStore = createPersistStore(
         const restoreState = {
           currentSessionIndex: get().currentSessionIndex,
           sessions: get().sessions.slice(),
+          tombstones: get().tombstones.filter(
+            (tombstone) => tombstone.id !== deletedSession.id,
+          ),
         };
 
         set(() => ({
           currentSessionIndex: nextIndex,
           sessions,
+          tombstones,
         }));
 
         showToast(
@@ -866,7 +876,13 @@ export const useChatStore = createPersistStore(
   },
   {
     name: StoreKey.Chat,
-    version: 3.3,
+    version: 3.4,
+    merge(persistedState, currentState) {
+      return mergeChatStates(
+        persistedState as Parameters<typeof mergeChatStates>[0],
+        currentState as Parameters<typeof mergeChatStates>[1],
+      ) as typeof currentState;
+    },
     migrate(persistedState, version) {
       const state = persistedState as any;
       const newState = JSON.parse(
@@ -929,6 +945,20 @@ export const useChatStore = createPersistStore(
           s.mask.modelConfig.compressModel = "";
           s.mask.modelConfig.compressProviderName = "";
         });
+      }
+
+      // Sessions stored by older versions have no reliable `lastUpdate`.
+      // Backfill it with 0 so last-write-wins merging treats them as the
+      // oldest possible revisions, and initialize the deletion tombstones.
+      if (version < 3.4) {
+        newState.sessions.forEach((s) => {
+          if (typeof s.lastUpdate !== "number") {
+            s.lastUpdate = 0;
+          }
+        });
+        if (!Array.isArray(newState.tombstones)) {
+          newState.tombstones = [];
+        }
       }
 
       return newState as any;
